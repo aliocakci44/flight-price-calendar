@@ -95,7 +95,7 @@ While no user exists and `FLEX_AUTH` is unset, the site is open (local developme
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FLEX_BUDGET` | `1200` | Max Google requests per day per install (`0` = unlimited). One page fetch = one request; a month of calendar ≈ 30 requests. When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
+| `FLEX_BUDGET` | `3000` | Max Google requests per day per install (`0` = unlimited). One page fetch = one request; a month of calendar ≈ 30 requests (per airport pair). When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
 | `FLEX_IP_LIMIT` | `20` | Calendar API requests per minute per client IP (`0` = off). |
 | `FLEX_AUTH` | *(empty)* | Optional Basic Auth fallback, e.g. `name:password` (comma-separated for several users). |
 | `FLEX_TS_SITE` / `FLEX_TS_SECRET` | *(empty)* | Cloudflare Turnstile widget keys for the login/register forms. Empty = widget hidden and verification skipped. |

@@ -90,7 +90,7 @@ SESSION_COOKIE = "flex_session"
 SESSION_TTL = 30 * 24 * 3600     # 30 days
 TS_SITE = os.environ.get("FLEX_TS_SITE", "")    # Cloudflare Turnstile
 TS_SECRET = os.environ.get("FLEX_TS_SECRET", "")
-BUDGET = int(os.environ.get("FLEX_BUDGET", "1200") or 0)   # daily requests, 0=unlimited
+BUDGET = int(os.environ.get("FLEX_BUDGET", "3000") or 0)   # daily requests, 0=unlimited
 IP_LIMIT = int(os.environ.get("FLEX_IP_LIMIT", "20") or 0)  # per /api minute, 0=off
 
 USERS_SCHEMA = """
