@@ -100,10 +100,13 @@ def _at(seq, i):
 
 
 def _hhmm(v):
-    if not isinstance(v, (list, tuple)) or len(v) < 2:
+    if not isinstance(v, (list, tuple)) or not v:
         return None
     try:
-        return "%02d:%02d" % (int(v[0]), int(v[1]))
+        # The page payload may send a whole hour as [10] (single element) -> minute 0
+        h = int(v[0])
+        m = int(v[1]) if len(v) > 1 else 0
+        return "%02d:%02d" % (h, m)
     except (TypeError, ValueError):
         return None
 

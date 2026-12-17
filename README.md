@@ -15,8 +15,11 @@ python webapp.py --port 8124
 
 ## Features
 
-- **Monthly calendar view** — cheapest price per day for up to ~11 months ahead,
-  fetched in a single Google RPC per route/month chunk.
+- **Monthly calendar view** — cheapest price per day for up to ~11 months ahead.
+  Prices come from Google Flights' public search page: because Google's private
+  calendar RPC now requires a browser-generated signature, each day of a month is
+  fetched as its own page (in parallel) and the first load of a month can take
+  ~20–40 s; the result is then cached for ~2 h.
 - **City = all airports** — selecting a city scans every airport in it and merges
   results per day (cheapest wins).
 - **Day view** — cheapest itineraries for a chosen day, with direct links to
@@ -35,11 +38,11 @@ python webapp.py --port 8124
 
 ## How the data is fetched
 
-Browsers cannot query Google Flights directly (no CORS on the RPC endpoints), so the
-Python server acts as the proxy:
+Browsers cannot query Google Flights directly (no CORS), so the Python server acts
+as the proxy:
 
 ```
-Browser  ──/api/*──▶  webapp.py  ──single stateless HTTPS request──▶  Google Flights RPC
+Browser  ──/api/*──▶  webapp.py  ──stateless HTTPS GET──▶  Google Flights search page
                           │
                           ▼
                    SQLite cache (route, date, price, currency only)
@@ -47,12 +50,16 @@ Browser  ──/api/*──▶  webapp.py  ──single stateless HTTPS request�
 
 - Every Google request is a fresh, cookie-less, stdlib HTTP request — nothing about
   you is attached.
-- Monthly calendar: `GetCalendarGraph` (one request covers a whole date range).
-- Day itineraries: `GetShoppingResults`.
+- The data is read from Google Flights' public search page
+  (`/travel/flights?tfs=…`), whose inline `ds:1` payload holds the flight rows.
+  Google's private RPC endpoints (`GetShoppingResults`, `GetCalendarGraph`) now
+  require a browser-generated signature and are not used.
+- Monthly calendar: one page per date in the month, fetched in parallel.
+- Day itineraries: one page for that date.
 - Calendar months are cached ~2 h, individual days ~20 min; stale cache is served
   as a fallback if Google refuses or the budget is exhausted.
 
-This is an **unofficial** client of an undocumented Google endpoint — built for
+This is an **unofficial** client of Google Flights' public search page — built for
 personal use. Expect occasional breakage when Google changes its internal format.
 
 ## Requirements
@@ -88,7 +95,7 @@ While no user exists and `FLEX_AUTH` is unset, the site is open (local developme
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FLEX_BUDGET` | `300` | Max Google RPC requests per day per install (`0` = unlimited). When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
+| `FLEX_BUDGET` | `1200` | Max Google requests per day per install (`0` = unlimited). One page fetch = one request; a month of calendar ≈ 30 requests. When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
 | `FLEX_IP_LIMIT` | `20` | Calendar API requests per minute per client IP (`0` = off). |
 | `FLEX_AUTH` | *(empty)* | Optional Basic Auth fallback, e.g. `name:password` (comma-separated for several users). |
 | `FLEX_TS_SITE` / `FLEX_TS_SECRET` | *(empty)* | Cloudflare Turnstile widget keys for the login/register forms. Empty = widget hidden and verification skipped. |
@@ -116,7 +123,7 @@ behind the tunnel.
 
 ```
 webapp.py                  HTTP server: routing, auth, cache, budgets, rate limits
-rpc_transport.py           Google Flights RPC transport (request building + parsing)
+rpc_transport.py           Google Flights page transport (URL building, ds:1 extraction)
 collectors/google_flights.py   Payload decoding helpers (flight rows, TFS encoder)
 web/                       Static UI (vanilla JS, no build step)
   index.html / app.js      Monthly calendar page

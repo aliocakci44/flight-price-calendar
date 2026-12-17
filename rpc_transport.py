@@ -1,216 +1,171 @@
 # -*- coding: utf-8 -*-
-"""GetShoppingResults RPC transport — pure RPC instead of the HTML page.
+"""Google Flights page transport — reads the ds:1 payload from the search page.
 
-Live-verified on 2026-11-10: data comes back without the
-x-goog-batchexecute-bgr signature. Per date, ~40 KB of JSON instead of
-~2.3 MB of HTML (~50x less).
+2026-12-17: the RPC endpoints (GetShoppingResults, GetCalendarGraph) answer
+unsigned requests with gRPC code 13 (ErrorResponse). The signature
+(x-goog-batchexecute-bgr) is produced by the page's own JS; a plain HTTP
+client cannot make it. The public search page is not gated that way:
+  GET https://www.google.com/travel/flights?tfs=<tfs>&hl=en&gl=US&curr=EUR
+Flight rows arrive inline in the page's AF_initDataCallback({key:'ds:1', ...})
+blob; data[3][0] rows have the same layout as the old RPC payload ->
+collectors.google_flights.parse_payload is reused as-is.
 
-Format (decoded from the fli source):
-  POST /_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/
-       GetShoppingResults?hl=en&curr=EUR
-  body: f.req=[null,"<JSON-proto>"]
-  JSON-proto (positional): [[], main, sort, all_results, 0, 1]
-  main[13]=segments; segment[3]=stops enum (0=any,1=nonstop,2=max1),
-  segment[6]=date, segment[14]=classifier (3=outbound).
+The page carries no calendar grid: monthly prices need one page per date
+(fetch_price / fetch_calendar_prices). One page is ~2.3 MB HTML (~300 KB gzip).
 
-Response: the first wrb.fr chunk's 3rd element of the )]}\' envelope is a
-JSON string; its payload is identical to the ds:1 proto (rows [3][0],
-airlines [7][1][1]) -> collectors.google_flights.parse_payload handles it.
-
-Privacy: no cookies; every request is a fresh single stdlib HTTP call.
+Privacy: no cookies; every request is a fresh, single stdlib HTTP call.
 """
+import gzip
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PARENT = os.path.dirname(HERE)
 sys.path.insert(0, PARENT)
 
-from collectors.google_flights import parse_payload   # noqa: E402
+from collectors.google_flights import encode_tfs, parse_payload   # noqa: E402
 
-RPC_URL = ("https://www.google.com/_/FlightsFrontendUi/data/"
-           "travel.frontend.flights.FlightsFrontendService/"
-           "GetShoppingResults")
+PAGE_URL = "https://www.google.com/travel/flights"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
 
-# pbj stops enum: 0=ANY, 1=NON_STOP, 2=ONE_OR_FEWER
-STOPS_ENUM = {"any": 0, "0": 1, "1": 2}
+PAGE_ATTEMPTS = 3       # retry when the page has no ds:1 (transient throttle)
+PAGE_PAUSE = 0.8        # base pause between attempts (seconds)
+
+# AF_initDataCallback({key: 'ds:1', hash: '..', data:[...], sideChannel: {}});
+_DS_BLOB = re.compile(r"AF_initDataCallback\((\{.*?\})\);", re.S)
+_DS_KEY = re.compile(r"key:\s*'([^']+)'")
+_DS_DATA = re.compile(r"data:(.*?), sideChannel", re.S)
+
+# tfs max_stops: pbj stops enum 0=any, 1=nonstop, 2=one_or_fewer
+_MAX_STOPS = {"0": 0, "1": 1}
 
 
-def build_proto(origin, dest, date, mode):
-    """One-way query proto (positional pbj): [[], main, sort, 1, 0, 1]."""
-    main = build_main_fields(origin, dest, date, mode)
-    return [[], main, 2, 1, 0, 1]   # sort=2 CHEAPEST, all_results=1
+def build_page_url(origin, dest, date_s, currency="EUR", mode="0"):
+    """Search-page URL: tfs (protobuf) + language/currency/country."""
+    tfs = encode_tfs(date_s, origin, dest,
+                     max_stops=_MAX_STOPS.get(str(mode)))
+    qs = urllib.parse.urlencode({"tfs": tfs, "hl": "en", "gl": "US",
+                                 "curr": currency})
+    return PAGE_URL + "?" + qs
 
 
-def fetch_rpc(origin, dest, date, currency="EUR", mode="0"):
-    """Fires the RPC, returns the raw text. Error -> RuntimeError."""
-    proto = build_proto(origin, dest, date, mode)
-    freq = json.dumps([None, json.dumps(proto, separators=(",", ":"))],
-                      separators=(",", ":"))
-    url = RPC_URL + "?" + urllib.parse.urlencode(
-        {"hl": "en", "curr": currency})
-    body = ("f.req=" + urllib.parse.quote(freq)).encode()
-    req = urllib.request.Request(url, data=body, headers={
-        "User-Agent": UA,
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "Origin": "https://www.google.com",
-        "Referer": "https://www.google.com/travel/flights",
-    })
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        txt = resp.read().decode("utf-8", errors="replace")
-    if len(txt) < 20:
-        raise RuntimeError("RPC response too short (%d bytes)" % len(txt))
-    return txt
+def _extract_ds1(html):
+    """Decodes the ds:1 blob in the page.
+    Returns (payload|None, is_error_response)."""
+    for m in _DS_BLOB.finditer(html):
+        blob = m.group(1)
+        k = _DS_KEY.search(blob)
+        if not k or k.group(1) != "ds:1":
+            continue
+        if "ErrorResponse" in blob:
+            return None, True
+        d = _DS_DATA.search(blob)
+        if not d:
+            continue
+        try:
+            return json.loads(d.group(1)), False
+        except ValueError:
+            return None, False
+    return None, False
 
 
-def parse_rpc_response(txt):
-    """Extracts the payload from the wrb.fr chunk -> flight list (ds:1)."""
-    m = re.search(r'\["wrb\.fr",null,"((?:[^"\\]|\\.)*)"', txt)
-    if not m:
-        # error envelope: [["er",...]] or empty
-        if '"er"' in txt[:80] or "]}'" not in txt[:5]:
-            raise RuntimeError("RPC error envelope: %s" % txt[:120])
-        raise RuntimeError("wrb.fr not found")
-    try:
-        inner = json.loads('"%s"' % m.group(1))
-    except ValueError:
-        raise RuntimeError("wrb.fr inner JSON string is malformed")
-    if not inner:
-        raise RuntimeError("RPC payload empty (error row?)")
-    try:
-        payload = json.loads(inner)
-    except ValueError:
-        raise RuntimeError("RPC inner JSON is malformed: %s" % inner[:100])
-    # error row check: ["wrb.fr", null, null, null, null, [code]]
-    m2 = re.search(r'\["wrb\.fr",null,null,[^\]]*\[(-?\d+)\]', txt)
-    if m2 and int(m2.group(1)) > 0:
-        raise RuntimeError("RPC rejection, gRPC code %s" % m2.group(1))
+def fetch_page_payload(origin, dest, date_s, currency="EUR", mode="0"):
+    """Fetches the search page and returns its ds:1 payload. Error -> RuntimeError."""
+    url = build_page_url(origin, dest, date_s, currency=currency, mode=mode)
+    last = None
+    for attempt in range(PAGE_ATTEMPTS):
+        if attempt:
+            time.sleep(PAGE_PAUSE * attempt)
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw = resp.read()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in enc:
+                    raw = gzip.decompress(raw)
+                html = raw.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code == 429 or exc.code >= 500:
+                # temporary rate limit: wait a little and retry
+                if attempt + 1 < PAGE_ATTEMPTS:
+                    time.sleep(2.5 * (attempt + 1))
+                continue
+            raise
+        payload, is_err = _extract_ds1(html)
+        if payload is not None:
+            return payload
+        if is_err:
+            last = RuntimeError(
+                "Google ErrorResponse: no ds:1 (temporary throttle)")
+        else:
+            last = RuntimeError(
+                "ds:1 not found (bot/consent page?)")
+    raise last
+
+
+def fetch_itins(origin, dest, date_s, currency="EUR", mode="0"):
+    """Page -> flight list. (Used by the day page.)"""
+    payload = fetch_page_payload(origin, dest, date_s,
+                                 currency=currency, mode=mode)
     return parse_payload(payload)
 
 
-def fetch_itins(origin, dest, date, currency="EUR", mode="0"):
-    """RPC -> flight list. (scan_one uses this directly.)"""
-    txt = fetch_rpc(origin, dest, date, currency=currency, mode=mode)
-    return parse_rpc_response(txt)
-
-
-# ---------------- GetCalendarGraph (1 request = whole range) ----------------
-# Live-verified on 2026-11-10: 142 days in a SINGLE request (0.2 s, ~21 KB).
-# fli's "bgr required/closed since 2026-08" measurement does not apply to
-# this transport. The request layout comes from fli DateSearchFilters.format():
-#   inner = [null, main, [from_date, to_date]]
-# Response row: ["YYYY-MM-DD", null, [[null, price], token], 1]
-
-CAL_URL = ("https://www.google.com/_/FlightsFrontendUi/data/"
-           "travel.frontend.flights.FlightsFrontendService/"
-           "GetCalendarGraph")
-
-
-def build_calendar_proto(origin, dest, from_d, to_d, mode="0"):
-    """Calendar graph request proto: [null, main, [from, to]]."""
-    main = build_main_fields(origin, dest, from_d, mode)
-    return [None, main, [from_d, to_d]]
-
-
-def build_main_fields(origin, dest, date, mode):
-    """main (positional pbj, 18 elements) — shared by ShoppingResults
-    and CalendarGraph."""
-    seg = [
-        [[[origin, 0]]],
-        [[[dest, 0]]],
-        None,
-        STOPS_ENUM.get(str(mode), 0),
-        None, None,
-        "%s" % date,
-        None, None, None, None, None, None, None,
-        3,                      # classifier outbound
-    ]
-    return [None, None, 2, None, [], 1, [1, 0, 0, 0], None, None, None,
-            None, None, None, [seg], None, None, None, 1]
-
-
-def fetch_calendar(origin, dest, from_d, to_d, currency="EUR", mode="0"):
-    """Fires the calendar graph RPC, returns the raw text."""
-    proto = build_calendar_proto(origin, dest, from_d, to_d, mode)
-    freq = json.dumps([None, json.dumps(proto, separators=(",", ":"))],
-                      separators=(",", ":"))
-    url = CAL_URL + "?" + urllib.parse.urlencode(
-        {"hl": "en", "curr": currency})
-    body = ("f.req=" + urllib.parse.quote(freq)).encode()
-    req = urllib.request.Request(url, data=body, headers={
-        "User-Agent": UA,
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "Origin": "https://www.google.com",
-        "Referer": "https://www.google.com/travel/flights",
-    })
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        txt = resp.read().decode("utf-8", errors="replace")
-    if len(txt) < 20:
-        raise RuntimeError("calendar response too short (%d bytes)" % len(txt))
-    return txt
-
-
-def parse_calendar_response(txt):
-    """Decodes the calendar response into [(date, price|None), ...].
-
-    2026-11-11: Google changed the envelope/layout. Errors now arrive like:
-      ["wrb.fr", null, null, null, null,
-       [<code>, null, [["type.googleapis.com/.../ErrorResponse", ...]]]]
-    The old regex caught a number from the trace id instead of the error
-    code. The envelope is now decoded directly as JSON."""
-    body = txt.lstrip()
-    if body.startswith(")]}'"):
-        body = body[4:].lstrip()
-    try:
-        envelope = json.loads(body)
-    except ValueError:
-        raise RuntimeError("calendar response is not JSON: %s" % txt[:120])
-    raw = None
-    for item in (envelope if isinstance(envelope, list) else [envelope]):
-        if not (isinstance(item, list) and item and item[0] == "wrb.fr"):
+def _cheapest_price(itins, mode):
+    """Cheapest price in the flight list; stop filter re-applied defensively."""
+    max_stops = _MAX_STOPS.get(str(mode))
+    prices = []
+    for it in itins:
+        p = it.get("price")
+        if not isinstance(p, (int, float)):
             continue
-        err = item[5] if len(item) > 5 else None
-        if (item[2] is None and isinstance(err, list) and err
-                and isinstance(err[0], int) and err[0] > 0):
-            raise RuntimeError("calendar RPC rejection (gRPC code %d)" % err[0])
-        if isinstance(item[2], str):
-            raw = item[2]
-            break
-    if raw is None:
-        raise RuntimeError("no data in calendar response: %s" % txt[:120])
-    payload = json.loads(raw)
-    out = []
-    date_re = re.compile(r"^\d{4}-\d\d-\d\d$")
+        if max_stops is not None and (it.get("stops_n") or 0) > max_stops:
+            continue
+        prices.append(p)
+    return min(prices) if prices else None
 
-    def walk(node):
-        if isinstance(node, list):
-            if node and isinstance(node[0], str) and \
-                    date_re.match(node[0]):
-                price = None
-                try:
-                    price = float(node[2][0][1])
-                except (IndexError, TypeError, ValueError):
-                    pass
-                out.append((node[0], price))
-                return
-            for ch in node:
-                walk(ch)
 
-    walk(payload)
-    if not out:
-        raise RuntimeError("no date rows in the calendar response")
-    return out
+def fetch_price(origin, dest, date_s, currency="EUR", mode="0"):
+    """Cheapest price for one date (page transport). None = no flights."""
+    payload = fetch_page_payload(origin, dest, date_s,
+                                 currency=currency, mode=mode)
+    return _cheapest_price(parse_payload(payload), mode)
 
 
 def fetch_calendar_prices(origin, dest, from_d, to_d,
                           currency="EUR", mode="0"):
-    """Calendar graph -> {date: price|None} dict."""
-    txt = fetch_calendar(origin, dest, from_d, to_d,
-                         currency=currency, mode=mode)
-    return dict(parse_calendar_response(txt))
+    """Date range -> {date: cheapest price|None}.
+
+    The page has no calendar grid: every date is a separate page. This runs
+    SEQUENTIALLY (for background jobs); the webapp uses its own parallel
+    pool per month (fetch_price). Raises the last error if no date works."""
+    out = {}
+    d = date.fromisoformat(from_d)
+    end = date.fromisoformat(to_d)
+    total = 0
+    errors = []
+    while d <= end:
+        ds = d.isoformat()
+        total += 1
+        try:
+            out[ds] = fetch_price(origin, dest, ds,
+                                  currency=currency, mode=mode)
+        except Exception as exc:
+            out[ds] = None
+            errors.append(exc)
+        d += timedelta(days=1)
+    if errors and len(errors) == total:
+        raise errors[-1]
+    return out

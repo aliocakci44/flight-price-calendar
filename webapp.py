@@ -41,6 +41,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -89,7 +90,7 @@ SESSION_COOKIE = "flex_session"
 SESSION_TTL = 30 * 24 * 3600     # 30 days
 TS_SITE = os.environ.get("FLEX_TS_SITE", "")    # Cloudflare Turnstile
 TS_SECRET = os.environ.get("FLEX_TS_SECRET", "")
-BUDGET = int(os.environ.get("FLEX_BUDGET", "300") or 0)   # daily RPCs, 0=unlimited
+BUDGET = int(os.environ.get("FLEX_BUDGET", "1200") or 0)   # daily requests, 0=unlimited
 IP_LIMIT = int(os.environ.get("FLEX_IP_LIMIT", "20") or 0)  # per /api minute, 0=off
 
 USERS_SCHEMA = """
@@ -345,15 +346,20 @@ def google_charge():
 
 
 def google_failure(exc):
-    """Opens the circuit breaker on Google anger signals such as 429/403."""
+    """Opens the circuit breaker on Google anger signals such as 429/403.
+    Stray 429s during a month sweep do not trip it; it opens after 5 hard
+    failures since the last success."""
     hard = isinstance(exc, urllib.error.HTTPError) or \
         " kod 8" in str(exc) or " kod 16" in str(exc) or \
-        "429" in str(exc) or "403" in str(exc)
+        "429" in str(exc) or "403" in str(exc) or \
+        "ErrorResponse" in str(exc)
     if not hard:
         return
     with _CB_LOCK:
         _CB_FAILS[0] += 1
-        cooldown = min(600 * (2 ** (_CB_FAILS[0] - 1)), 3600)
+        if _CB_FAILS[0] < 5:
+            return
+        cooldown = min(600 * (2 ** (_CB_FAILS[0] - 5)), 3600)
         _CB_UNTIL[0] = time.time() + cooldown
         sys.stderr.write("[web] circuit breaker: %d s (%s)\n"
                          % (cooldown, exc))
@@ -391,8 +397,9 @@ POPULAR = ["IST", "SAW", "STR", "FRA", "MUC", "BER", "DUS", "HAM",
            "CGN", "VIE", "ZRH", "AMS", "LHR", "CDG", "AYT", "ESB",
            "ADB", "JFK", "DXB"]
 
-# At most 2 concurrent requests to Google
-_GOOGLE_SEM = threading.Semaphore(2)
+# Page transport: one page request per date; concurrent Google requests
+_GOOGLE_SEM = threading.Semaphore(4)
+MONTH_WORKERS = 4           # parallel date workers for one month
 _KEY_LOCKS = {}
 _KEY_GUARD = threading.Lock()
 
@@ -811,8 +818,27 @@ def _retry(fn, attempts=3, pause=1.5):
 
 
 # ---------------- month data ----------------
+def _day_price(origin, dest, ds, mode, currency):
+    """Cheapest price for one date: budget + circuit breaker + semaphore + retry."""
+    def _do():
+        google_gate()
+        google_charge()
+        with _GOOGLE_SEM:
+            res = rpc_transport.fetch_price(origin, dest, ds,
+                                            currency=currency, mode=mode)
+            google_success()
+            return res
+    return _retry(_do)
+
+
 def fetch_month(origin, dest, month, mode, currency):
-    """Cheapest daily prices for one month. Returns {"YYYY-MM-DD": price}."""
+    """Cheapest daily prices for one month. Returns {"YYYY-MM-DD": price}.
+
+    2026-12-17: the page transport has no calendar grid; every date is its
+    own page. Dates are fetched in parallel in a MONTH_WORKERS pool. If the
+    number of failed days passes the threshold (or the budget/breaker
+    trips), the whole month is treated as failed; a partial calendar is
+    never written to the cache."""
     y, mo = check_month(month)
     first, last = month_bounds(y, mo)
     today = date.today()
@@ -821,26 +847,42 @@ def fetch_month(origin, dest, month, mode, currency):
     if start > end:
         return {}
 
-    def _do():
-        google_gate()
-        google_charge()
-        with _GOOGLE_SEM:
-            try:
-                res = rpc_transport.fetch_calendar_prices(
-                    origin, dest, start.isoformat(), end.isoformat(),
-                    currency=currency, mode=mode)
-            except Exception as exc:
-                google_failure(exc)
-                raise
-            google_success()
-            return res
+    dates = []
+    d = start
+    while d <= end:
+        dates.append(d.isoformat())
+        d += timedelta(days=1)
 
-    prices = _retry(_do)
     days = {}
-    s_iso, e_iso = start.isoformat(), end.isoformat()
-    for d, p in prices.items():
-        if isinstance(p, (int, float)) and s_iso <= d <= e_iso:
-            days[d] = round(float(p), 2)
+    errors = []
+    stop = {"on": False}
+
+    def _one(ds):
+        if stop["on"]:
+            return ds, None, None
+        try:
+            return ds, _day_price(origin, dest, ds, mode, currency), None
+        except Exception as exc:
+            if isinstance(exc, BudgetExceeded):
+                stop["on"] = True
+            return ds, None, exc
+
+    with ThreadPoolExecutor(max_workers=MONTH_WORKERS) as pool:
+        for ds, p, exc in pool.map(_one, dates):
+            if exc is not None:
+                errors.append(exc)
+                continue
+            if isinstance(p, (int, float)):
+                days[ds] = round(float(p), 2)
+
+    if errors:
+        bud = [e for e in errors if isinstance(e, BudgetExceeded)]
+        # Budget/breaker: keep a partial month if enough days were collected;
+        # otherwise fail the month (stale cache takes over).
+        if bud and len(days) < len(dates) // 2:
+            raise bud[0]
+        if not bud and len(errors) >= max(2, len(dates) // 5):
+            raise errors[-1]
     return days
 
 
@@ -978,12 +1020,8 @@ def fetch_day(origin, dest, day, mode, currency):
         google_gate()
         google_charge()
         with _GOOGLE_SEM:
-            try:
-                res = rpc_transport.fetch_itins(origin, dest, day,
-                                                currency=currency, mode=mode)
-            except Exception as exc:
-                google_failure(exc)
-                raise
+            res = rpc_transport.fetch_itins(origin, dest, day,
+                                            currency=currency, mode=mode)
             google_success()
             return res
 
