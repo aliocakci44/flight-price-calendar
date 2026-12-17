@@ -71,9 +71,14 @@ def _extract_ds1(html):
         if not d:
             continue
         try:
-            return json.loads(d.group(1)), False
+            payload = json.loads(d.group(1))
         except ValueError:
             return None, False
+        if isinstance(payload, list) and len(payload) >= 4:
+            return payload, False
+        # unexpected short payload (e.g. quota reply [[..],[[8,...]]])
+        # is not a flight list -> treat as error (never cache "0 days")
+        return None, True
     return None, False
 
 
