@@ -10,8 +10,9 @@ Flight rows arrive inline in the page's AF_initDataCallback({key:'ds:1', ...})
 blob; data[3][0] rows have the same layout as the old RPC payload ->
 collectors.google_flights.parse_payload is reused as-is.
 
-The page carries no calendar grid: monthly prices need one page per date
-(fetch_price / fetch_calendar_prices). One page is ~2.3 MB HTML (~300 KB gzip).
+The page carries no calendar grid: fetch_price uses one page per date.
+fetch_calendar_prices first tries Chrome's signed GetCalendarGraph (~60 days,
+one request); without Chrome it falls back to one page per date.
 
 Privacy: no cookies; every request is a fresh, single stdlib HTTP call.
 """
@@ -149,28 +150,55 @@ def fetch_price(origin, dest, date_s, currency="EUR", mode="0"):
     return _cheapest_price(parse_payload(payload), mode)
 
 
+def _browser_graph():
+    """Chrome signed GetCalendarGraph bridge if available, else None."""
+    try:
+        import browser_rpc
+    except Exception:
+        return None
+    try:
+        return browser_rpc if browser_rpc.available() else None
+    except Exception:
+        return None
+
+
 def fetch_calendar_prices(origin, dest, from_d, to_d,
                           currency="EUR", mode="0"):
     """Date range -> {date: cheapest price|None}.
 
-    The page has no calendar grid: every date is a separate page. This runs
-    SEQUENTIALLY (for background jobs); the webapp uses its own parallel
-    pool per month (fetch_price). Raises the last error if no date works."""
+    Primary path: Chrome's signed GetCalendarGraph (~60 days, one page).
+    Without Chrome / on failure: one page per date (sequential; for
+    background jobs). Raises the last error if no date could be fetched."""
     out = {}
     d = date.fromisoformat(from_d)
     end = date.fromisoformat(to_d)
-    total = 0
-    errors = []
+    last = None
+    succeeded = 0
+    br = _browser_graph()
     while d <= end:
+        span_end = min(end, d + timedelta(days=52))
+        if br is not None:
+            try:
+                prices = br.calendar_graph(origin, dest, d.isoformat(),
+                                           currency=currency, mode=mode)
+            except Exception as exc:
+                last = exc
+                prices = None
+            if prices is not None:
+                while d <= span_end:
+                    out[d.isoformat()] = prices.get(d.isoformat())
+                    succeeded += 1
+                    d += timedelta(days=1)
+                continue
         ds = d.isoformat()
-        total += 1
         try:
             out[ds] = fetch_price(origin, dest, ds,
                                   currency=currency, mode=mode)
+            succeeded += 1
         except Exception as exc:
             out[ds] = None
-            errors.append(exc)
+            last = exc
         d += timedelta(days=1)
-    if errors and len(errors) == total:
-        raise errors[-1]
+    if succeeded == 0 and last is not None:
+        raise last
     return out

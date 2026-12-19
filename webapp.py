@@ -50,6 +50,10 @@ PARENT = os.path.dirname(HERE)
 sys.path.insert(0, PARENT)
 sys.path.insert(0, HERE)
 
+try:
+    import browser_rpc                                          # noqa: E402
+except Exception:      # optional fast path; page transport still works
+    browser_rpc = None
 import rpc_transport                                          # noqa: E402
 from collectors.google_flights import encode_tfs              # noqa: E402
 
@@ -831,14 +835,45 @@ def _day_price(origin, dest, ds, mode, currency):
     return _retry(_do)
 
 
+def _month_graph(origin, dest, start, end, mode, currency):
+    """Chrome's own signed GetCalendarGraph call (~60 days, one page).
+    Returns {date: price}; None when Chrome is missing/fails -> page path."""
+    if browser_rpc is None or not browser_rpc.available():
+        return None
+    google_gate()
+    try:
+        browser_rpc.prepare()
+    except Exception:
+        return None
+    google_charge()
+    try:
+        with _GOOGLE_SEM:
+            prices = browser_rpc.calendar_graph(
+                origin, dest, start.isoformat(),
+                currency=currency, mode=mode)
+    except Exception as exc:
+        google_failure(exc)
+        return None
+    google_success()
+    days = {}
+    d = start
+    while d <= end:
+        p = prices.get(d.isoformat())
+        if isinstance(p, (int, float)):
+            days[d.isoformat()] = round(float(p), 2)
+        d += timedelta(days=1)
+    return days or None
+
+
 def fetch_month(origin, dest, month, mode, currency):
     """Cheapest daily prices for one month. Returns {"YYYY-MM-DD": price}.
 
-    2026-12-17: the page transport has no calendar grid; every date is its
-    own page. Dates are fetched in parallel in a MONTH_WORKERS pool. If the
-    number of failed days passes the threshold (or the budget/breaker
-    trips), the whole month is treated as failed; a partial calendar is
-    never written to the cache."""
+    Primary path: Chrome's own signed GetCalendarGraph RPC (~60 days in one
+    request; one page + one RPC instead of 30 pages). If Chrome is missing
+    or fails: page transport, one page per date, fetched in parallel in a
+    MONTH_WORKERS pool. If the number of failed days passes the threshold
+    (or the budget/breaker trips), the whole month is treated as failed; a
+    partial calendar is never written to the cache."""
     y, mo = check_month(month)
     first, last = month_bounds(y, mo)
     today = date.today()
@@ -846,6 +881,10 @@ def fetch_month(origin, dest, month, mode, currency):
     start, end = max(first, today), min(last, horizon)
     if start > end:
         return {}
+
+    graph = _month_graph(origin, dest, start, end, mode, currency)
+    if graph is not None:
+        return graph
 
     dates = []
     d = start

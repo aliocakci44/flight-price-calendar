@@ -16,10 +16,10 @@ python webapp.py --port 8124
 ## Features
 
 - **Monthly calendar view** — cheapest price per day for up to ~11 months ahead.
-  Prices come from Google Flights' public search page: because Google's private
-  calendar RPC now requires a browser-generated signature, each day of a month is
-  fetched as its own page (in parallel) and the first load of a month can take
-  ~20–40 s; the result is then cached for ~2 h.
+  When a local Chrome/Chromium/Edge is available, one search page plus Google's
+  own signed `GetCalendarGraph` request yields ~60 days at once (~1 request per
+  month); without Chrome it falls back to one search page per day in parallel
+  (~20–40 s for the first load of a month). Results are cached for ~2 h.
 - **City = all airports** — selecting a city scans every airport in it and merges
   results per day (cheapest wins).
 - **Day view** — cheapest itineraries for a chosen day, with direct links to
@@ -42,22 +42,27 @@ Browsers cannot query Google Flights directly (no CORS), so the Python server ac
 as the proxy:
 
 ```
-Browser  ──/api/*──▶  webapp.py  ──stateless HTTPS GET──▶  Google Flights search page
-                          │
+Browser  ──/api/*──▶  webapp.py  ──fast path──▶  local Chrome (CDP)  ──▶  Google Flights
+                          │    └─fallback────▶  stdlib HTTPS GET (search page)
                           ▼
                    SQLite cache (route, date, price, currency only)
 ```
 
-- Every Google request is a fresh, cookie-less, stdlib HTTP request — nothing about
-  you is attached.
-- The data is read from Google Flights' public search page
-  (`/travel/flights?tfs=…`), whose inline `ds:1` payload holds the flight rows.
-  Google's private RPC endpoints (`GetShoppingResults`, `GetCalendarGraph`) now
-  require a browser-generated signature and are not used.
-- Monthly calendar: one page per date in the month, fetched in parallel.
-- Day itineraries: one page for that date.
-- Calendar months are cached ~2 h, individual days ~20 min; stale cache is served
-  as a fallback if Google refuses or the budget is exhausted.
+- **Fast path (monthly calendar, `browser_rpc.py`)**: Google's `GetCalendarGraph`
+  endpoint now requires the `x-goog-batchexecute-bgr` signature, which only the
+  page's own JS can produce. The server launches an installed Chrome/Chromium/Edge
+  with a throwaway profile off-screen (headful), loads one search page for the
+  month, clicks "Price graph", and reads the page's own signed response over the
+  Chrome DevTools Protocol. One page + one request returns ~60 days of daily prices.
+- **Fallback (day itineraries and no-Chrome months, `rpc_transport.py`)**: a fresh,
+  cookie-less stdlib HTTP GET of the public search page (`/travel/flights?tfs=…`).
+  Flight rows come from the inline `ds:1` payload, merging both the "Top flights"
+  (`payload[2][0]`) and "Other flights" (`payload[3][0]`) lists. Monthly fallback
+  fetches one page per date in parallel.
+- Calendar months and individual days are cached in SQLite (~2 h / ~20 min); stale
+  cache is served as a fallback if Google refuses or the budget is exhausted.
+- Set `FLEX_BROWSER=0` to disable the browser fast path; `FLEX_CHROME=/path/to/chrome`
+  pins the browser binary explicitly.
 
 This is an **unofficial** client of Google Flights' public search page — built for
 personal use. Expect occasional breakage when Google changes its internal format.
@@ -65,6 +70,9 @@ personal use. Expect occasional breakage when Google changes its internal format
 ## Requirements
 
 - Python 3.8+ (standard library only; tested on Windows, Linux and Android/Termux)
+- Optional: a locally installed Chrome, Chromium or Edge for the fast path. It must
+  be able to open a headful window (positioned off-screen); on a headless server
+  use `FLEX_BROWSER=0` or a virtual display (e.g. Xvfb).
 - An internet connection (that's it)
 
 ## Quick start
@@ -95,8 +103,10 @@ While no user exists and `FLEX_AUTH` is unset, the site is open (local developme
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FLEX_BUDGET` | `3000` | Max Google requests per day per install (`0` = unlimited). One page fetch = one request; a month of calendar ≈ 30 requests (per airport pair). When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
+| `FLEX_BUDGET` | `3000` | Max Google requests per day per install (`0` = unlimited). One browser graph call = one request for ~60 days; the no-Chrome fallback uses one page per date (~30 requests per month per airport pair). When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
 | `FLEX_IP_LIMIT` | `20` | Calendar API requests per minute per client IP (`0` = off). |
+| `FLEX_BROWSER` | `1` | Set to `0` to disable the Chrome/Chromium fast path (year-round page transport only). |
+| `FLEX_CHROME` | *(auto)* | Explicit path to a Chrome/Chromium/Edge binary. When unset, common install locations are probed. |
 | `FLEX_AUTH` | *(empty)* | Optional Basic Auth fallback, e.g. `name:password` (comma-separated for several users). |
 | `FLEX_TS_SITE` / `FLEX_TS_SECRET` | *(empty)* | Cloudflare Turnstile widget keys for the login/register forms. Empty = widget hidden and verification skipped. |
 
@@ -123,6 +133,7 @@ behind the tunnel.
 
 ```
 webapp.py                  HTTP server: routing, auth, cache, budgets, rate limits
+browser_rpc.py             Optional Chrome/CDP bridge for Google's signed GetCalendarGraph
 rpc_transport.py           Google Flights page transport (URL building, ds:1 extraction)
 collectors/google_flights.py   Payload decoding helpers (flight rows, TFS encoder)
 web/                       Static UI (vanilla JS, no build step)
@@ -141,8 +152,11 @@ web/                       Static UI (vanilla JS, no build step)
 - Language preference is `localStorage`-only, never transmitted.
 - The optional session cookie is `HttpOnly`, `SameSite=Lax` (and `Secure` behind HTTPS),
   used solely for authentication; `logout` deletes it.
-- Requests to Google are cookie-less single HTTP requests — no Google session,
+- Fallback requests to Google are cookie-less single HTTP requests — no Google session,
   no tracking cookies, no NID.
+- The browser fast path uses a temporary Chrome profile inside `data/` (separate from
+  your own browser profile), disables extensions and sync, and is deleted on exit;
+  no Google session or personal cookies are reused.
 
 ## Disclaimer
 
