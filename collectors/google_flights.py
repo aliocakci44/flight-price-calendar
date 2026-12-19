@@ -189,7 +189,8 @@ def parse_flights(html_text):
 def parse_payload(payload):
     """Converts the GetShoppingResults response payload into a flight list.
     Both ds:1 (HTML) and RPC (wrb.fr) carry the same proto, so both go
-    through this function: rows payload[3][0], airlines payload[7][1][1]."""
+    through this function: rows payload[2][0] ("Top flights") +
+    payload[3][0] ("Other flights"), airlines payload[7][1][1]."""
     try:
         am = payload[7][1][1]
         airlines_map = dict(am) if am else {}
@@ -197,11 +198,22 @@ def parse_payload(payload):
         # this block comes back as None for same-day/flight-less queries
         airlines_map = {}
     out = []
-    try:
-        rows = payload[3][0]
-    except (TypeError, IndexError, KeyError):
-        rows = None
-    if rows is None:
+    rows = []
+    seen = set()
+    for slot in (2, 3):
+        try:
+            part = payload[slot][0]
+        except (TypeError, IndexError, KeyError):
+            continue
+        if not isinstance(part, list):
+            continue
+        for k in part:
+            sig = json.dumps(k, sort_keys=True)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            rows.append(k)
+    if not rows:
         return out
     for k in rows:
         flight = k[0]
