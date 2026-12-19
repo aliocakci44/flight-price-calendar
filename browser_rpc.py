@@ -15,6 +15,9 @@ Provides:
 Raises BrowserUnavailable when Chrome is missing/cannot start; the caller
 falls back to the page transport.
 
+When idle, Chrome closes itself after FLEX_BROWSER_IDLE seconds (default
+120; 0 disables) and relaunches on the next request.
+
 Disable with: FLEX_BROWSER=0
 """
 import atexit
@@ -255,6 +258,46 @@ class BrowserSession:
         self.cdp = None
         self.profile = None
         self.lock = threading.RLock()
+        self._idle_timer = None
+        self._idle_gen = 0
+        self._last_used = 0.0
+
+    def _cancel_idle(self):
+        self._idle_gen += 1
+        timer = self._idle_timer
+        self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _touch_idle(self):
+        """Marks activity; schedules Chrome shutdown when idle."""
+        self._cancel_idle()
+        self._last_used = time.monotonic()
+        try:
+            sec = float(os.environ.get("FLEX_BROWSER_IDLE", "120") or 0)
+        except ValueError:
+            sec = 120.0
+        if sec <= 0 or self.proc is None:
+            return
+        timer = threading.Timer(sec, self._idle_close, args=(self._idle_gen,))
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _idle_close(self, gen):
+        with self.lock:
+            if gen != self._idle_gen:
+                return
+            try:
+                sec = float(os.environ.get("FLEX_BROWSER_IDLE", "120") or 0)
+            except ValueError:
+                sec = 120.0
+            if sec <= 0:
+                return
+            if time.monotonic() - self._last_used < sec - 0.05:
+                self._touch_idle()
+                return
+            self.close()
 
     # ---- lifecycle ----
     @staticmethod
@@ -269,6 +312,7 @@ class BrowserSession:
     def ensure(self):
         if self.cdp is not None:
             if self.proc is not None and self.proc.poll() is None:
+                self._touch_idle()
                 return
             self.close()
         chrome = find_chrome()
@@ -330,8 +374,11 @@ class BrowserSession:
         except Exception as exc:
             self.close()
             raise BrowserUnavailable("CDP connection: %s" % exc)
+        self._touch_idle()
 
     def close(self):
+        self._cancel_idle()
+        self._last_used = 0.0
         try:
             if self.cdp is not None:
                 self.cdp.close()
@@ -421,51 +468,60 @@ class BrowserSession:
     def calendar_graph(self, origin, dest, anchor, currency="EUR", mode="0"):
         """60-day price graph: {date: price}. 1 page + 1 signed RPC."""
         with self.lock:
-            self.ensure()
-            url = rpc_transport.build_page_url(
-                origin, dest, anchor, currency=currency, mode=mode)
-            since = len(self.cdp.reqs.get("GetCalendarGraph", []))
-            self._goto(url)
-            ready = """(() => {
-              const b = [...document.querySelectorAll("button")]
-                .find(e => /price graph/i.test(e.innerText || ""));
-              const t = (document.body && document.body.innerText) || "";
-              return !!(b && /Top flights|Search results|results returned/i
-                .test(t));
-            })()"""
-            if not self._wait_js(ready, 18):
-                raise RuntimeError("page results did not become ready")
-            body = None
-            for _ in range(3):
-                try:
-                    self._eval("""(() => {
-                      const b = [...document.querySelectorAll("button")]
-                        .find(e => /price graph/i.test(e.innerText || ""));
-                      if (b) b.click();
-                      return !!b;
-                    })()""")
-                except Exception:
-                    pass
-                body = self._wait_rpc("GetCalendarGraph", since, 5)
-                if body:
-                    break
-            if not body:
-                raise RuntimeError("no GetCalendarGraph response")
-            payload = _wrb_payload(body)
-            cal = payload[1]
-            out = {}
-            for e in cal or []:
-                if (isinstance(e, list) and len(e) >= 3
-                        and isinstance(e[0], str) and len(e[0]) == 10):
+            try:
+                self.ensure()
+                url = rpc_transport.build_page_url(
+                    origin, dest, anchor, currency=currency, mode=mode)
+                since = len(self.cdp.reqs.get("GetCalendarGraph", []))
+                self._goto(url)
+                ready = """(() => {
+                  const b = [...document.querySelectorAll("button")]
+                    .find(e => /price graph/i.test(e.innerText || ""));
+                  const t = (document.body && document.body.innerText) || "";
+                  return !!(b && /Top flights|Search results|results returned/i
+                    .test(t));
+                })()"""
+                if not self._wait_js(ready, 25):
+                    raise RuntimeError("page results did not become ready")
+                body = None
+                for _ in range(3):
                     try:
-                        price = e[2][0][1]
-                    except (IndexError, TypeError):
-                        continue
-                    if isinstance(price, (int, float)):
-                        out[e[0]] = float(price)
-            if not out:
-                raise RuntimeError("calendar graph empty")
-            return out
+                        self._eval("""(() => {
+                          const b = [...document.querySelectorAll("button")]
+                            .find(e => /price graph/i.test(e.innerText || ""));
+                          if (b) b.click();
+                          return !!b;
+                        })()""")
+                    except Exception:
+                        pass
+                    body = self._wait_rpc("GetCalendarGraph", since, 5)
+                    if body:
+                        break
+                if not body:
+                    raise RuntimeError("no GetCalendarGraph response")
+                payload = _wrb_payload(body)
+                cal = payload[1]
+                out = {}
+                for e in cal or []:
+                    if (isinstance(e, list) and len(e) >= 3
+                            and isinstance(e[0], str) and len(e[0]) == 10):
+                        try:
+                            price = e[2][0][1]
+                        except (IndexError, TypeError):
+                            continue
+                        if isinstance(price, (int, float)):
+                            out[e[0]] = float(price)
+                if not out:
+                    raise RuntimeError("calendar graph empty")
+                return out
+            finally:
+                if self.cdp is not None:
+                    try:
+                        self.cdp.call("Page.navigate",
+                                      {"url": "about:blank"}, timeout=3)
+                    except Exception:
+                        pass
+                self._touch_idle()
 
 
 _SESSION = None
@@ -491,6 +547,16 @@ def get_session():
 def available():
     """Can Chrome run? (Path check only, does not launch.)"""
     return enabled() and find_chrome() is not None
+
+
+def reset():
+    """Closes the persistent Chrome session; the next call relaunches it."""
+    global _SESSION
+    with _SESSION_LOCK:
+        sess = _SESSION
+    if sess is not None:
+        with sess.lock:
+            sess.close()
 
 
 def prepare():

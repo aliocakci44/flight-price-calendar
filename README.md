@@ -17,8 +17,10 @@ python webapp.py --port 8124
 
 - **Monthly calendar view** — cheapest price per day for up to ~11 months ahead.
   When a local Chrome/Chromium/Edge is available, one search page plus Google's
-  own signed `GetCalendarGraph` request yields ~60 days at once (~1 request per
-  month); without Chrome it falls back to one search page per day in parallel
+  own signed `GetCalendarGraph` request yields ~60 days at once; all returned
+  days are cached (~2 h) so overlapping months reuse them (~1 request per month,
+  fewer across a year). Chrome closes after 2 minutes idle and relaunches on
+  demand. Without Chrome it falls back to one search page per day in parallel
   (~20–40 s for the first load of a month). Results are cached for ~2 h.
 - **City = all airports** — selecting a city scans every airport in it and merges
   results per day (cheapest wins).
@@ -54,6 +56,10 @@ Browser  ──/api/*──▶  webapp.py  ──fast path──▶  local Chrom
   with a throwaway profile off-screen (headful), loads one search page for the
   month, clicks "Price graph", and reads the page's own signed response over the
   Chrome DevTools Protocol. One page + one request returns ~60 days of daily prices.
+  Every returned day is stored in a `graph_days` cache (~2 h), so later month
+  requests reuse overlapping days and only fetch missing dates. After each request
+  the page is blanked; after 2 minutes idle (`FLEX_BROWSER_IDLE`) Chrome is closed
+  and relaunched on the next request.
 - **Fallback (day itineraries and no-Chrome months, `rpc_transport.py`)**: a fresh,
   cookie-less stdlib HTTP GET of the public search page (`/travel/flights?tfs=…`).
   Flight rows come from the inline `ds:1` payload, merging both the "Top flights"
@@ -106,6 +112,7 @@ While no user exists and `FLEX_AUTH` is unset, the site is open (local developme
 | `FLEX_BUDGET` | `3000` | Max Google requests per day per install (`0` = unlimited). One browser graph call = one request for ~60 days; the no-Chrome fallback uses one page per date (~30 requests per month per airport pair). When exhausted, cached routes are served stale; uncached routes get HTTP 503. |
 | `FLEX_IP_LIMIT` | `20` | Calendar API requests per minute per client IP (`0` = off). |
 | `FLEX_BROWSER` | `1` | Set to `0` to disable the Chrome/Chromium fast path (year-round page transport only). |
+| `FLEX_BROWSER_IDLE` | `120` | Seconds of inactivity before the fast-path Chrome closes itself (`0` keeps it running). The next request relaunches it (~5–7 s). |
 | `FLEX_CHROME` | *(auto)* | Explicit path to a Chrome/Chromium/Edge binary. When unset, common install locations are probed. |
 | `FLEX_AUTH` | *(empty)* | Optional Basic Auth fallback, e.g. `name:password` (comma-separated for several users). |
 | `FLEX_TS_SITE` / `FLEX_TS_SECRET` | *(empty)* | Cloudflare Turnstile widget keys for the login/register forms. Empty = widget hidden and verification skipped. |

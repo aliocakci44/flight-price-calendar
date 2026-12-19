@@ -62,6 +62,7 @@ PLACES_PATH = os.path.join(WEB_DIR, "places.json")
 DB_PATH = os.path.join(HERE, "data", "webcache.db")
 HORIZON_DAYS = 330          # Google's booking horizon (~11 months)
 MONTH_TTL = 2 * 3600
+GRAPH_TTL = MONTH_TTL      # cache lifetime for daily prices from the graph
 DAY_TTL = 20 * 60
 FMT = "%Y-%m-%d %H:%M:%S"
 MAX_AIRPORTS = 6            # per-side cap (to avoid request storms)
@@ -460,6 +461,11 @@ CREATE TABLE IF NOT EXISTS day_cache (
   d TEXT NOT NULL, payload TEXT NOT NULL, fetched_at TEXT NOT NULL,
   PRIMARY KEY (route, mode, currency, d)
 );
+CREATE TABLE IF NOT EXISTS graph_days (
+  route TEXT NOT NULL, mode TEXT NOT NULL, currency TEXT NOT NULL,
+  d TEXT NOT NULL, price REAL NOT NULL, fetched_at TEXT NOT NULL,
+  PRIMARY KEY (route, mode, currency, d)
+);
 """
 
 
@@ -514,6 +520,57 @@ def cache_put(table, keycol, route, mode, currency, key, payload,
             (route, mode, currency, key,
              json.dumps(payload, ensure_ascii=False),
              datetime.utcnow().strftime(FMT)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def graph_days_get(route, mode, currency, dates, path=DB_PATH):
+    """Fresh graph-cached days: ({date: price}, missing_dates)."""
+    if not dates:
+        return {}, []
+    want = set(dates)
+    now = datetime.utcnow()
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        rows = conn.execute(
+            "SELECT d, price, fetched_at FROM graph_days "
+            "WHERE route=? AND mode=? AND currency=? AND d>=? AND d<=?",
+            (route, mode, currency, dates[0], dates[-1])).fetchall()
+    finally:
+        conn.close()
+    found = {}
+    for d, price, fetched_at in rows:
+        if d not in want:
+            continue
+        try:
+            age = (now - datetime.strptime(fetched_at, FMT)).total_seconds()
+        except ValueError:
+            continue
+        if age <= GRAPH_TTL:
+            found[d] = float(price)
+    missing = [d for d in dates if d not in found]
+    return found, missing
+
+
+def graph_days_put(route, mode, currency, prices, path=DB_PATH):
+    """Stores all days returned by the graph (~60 days) in the cache."""
+    stamp = datetime.utcnow().strftime(FMT)
+    rows = []
+    for d, p in prices.items():
+        if isinstance(p, (int, float)):
+            rows.append((route, mode, currency, d, round(float(p), 2),
+                         stamp))
+    if not rows:
+        return
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        conn.executemany(
+            "INSERT INTO graph_days "
+            "(route, mode, currency, d, price, fetched_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(route, mode, currency, d) "
+            "DO UPDATE SET price=excluded.price, "
+            "fetched_at=excluded.fetched_at", rows)
         conn.commit()
     finally:
         conn.close()
@@ -835,9 +892,10 @@ def _day_price(origin, dest, ds, mode, currency):
     return _retry(_do)
 
 
-def _month_graph(origin, dest, start, end, mode, currency):
+def _month_graph(origin, dest, anchor, mode, currency):
     """Chrome's own signed GetCalendarGraph call (~60 days, one page).
-    Returns {date: price}; None when Chrome is missing/fails -> page path."""
+    Returns ALL days from the graph as {date: price}; None when Chrome is
+    missing/fails -> page path."""
     if browser_rpc is None or not browser_rpc.available():
         return None
     google_gate()
@@ -846,30 +904,38 @@ def _month_graph(origin, dest, start, end, mode, currency):
     except Exception:
         return None
     google_charge()
-    try:
-        with _GOOGLE_SEM:
-            prices = browser_rpc.calendar_graph(
-                origin, dest, start.isoformat(),
-                currency=currency, mode=mode)
-    except Exception as exc:
-        google_failure(exc)
+    last_exc = None
+    for attempt in range(2):
+        try:
+            with _GOOGLE_SEM:
+                prices = browser_rpc.calendar_graph(
+                    origin, dest, anchor.isoformat(),
+                    currency=currency, mode=mode)
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                try:
+                    browser_rpc.reset()
+                except Exception:
+                    pass
+    if last_exc is not None:
+        sys.stderr.write("[web] graph path failed: %s\n" % last_exc)
+        google_failure(last_exc)
         return None
     google_success()
-    days = {}
-    d = start
-    while d <= end:
-        p = prices.get(d.isoformat())
-        if isinstance(p, (int, float)):
-            days[d.isoformat()] = round(float(p), 2)
-        d += timedelta(days=1)
-    return days or None
+    return {d: round(float(p), 2) for d, p in prices.items()
+            if isinstance(p, (int, float))}
 
 
 def fetch_month(origin, dest, month, mode, currency):
     """Cheapest daily prices for one month. Returns {"YYYY-MM-DD": price}.
 
     Primary path: Chrome's own signed GetCalendarGraph RPC (~60 days in one
-    request; one page + one RPC instead of 30 pages). If Chrome is missing
+    request; one page + one RPC instead of 30 pages). Every day returned by
+    the graph is stored in the `graph_days` cache; later month requests reuse
+    those days and only call the RPC for missing dates. If Chrome is missing
     or fails: page transport, one page per date, fetched in parallel in a
     MONTH_WORKERS pool. If the number of failed days passes the threshold
     (or the budget/breaker trips), the whole month is treated as failed; a
@@ -882,15 +948,28 @@ def fetch_month(origin, dest, month, mode, currency):
     if start > end:
         return {}
 
-    graph = _month_graph(origin, dest, start, end, mode, currency)
-    if graph is not None:
-        return graph
-
     dates = []
     d = start
     while d <= end:
         dates.append(d.isoformat())
         d += timedelta(days=1)
+
+    route = origin + "-" + dest
+    glock = key_lock("g|%s|%s|%s" % (route, mode, currency))
+    with glock:
+        cached, missing = graph_days_get(route, mode, currency, dates)
+        if not missing:
+            return cached
+        if browser_rpc is not None and browser_rpc.available():
+            prices = _month_graph(origin, dest,
+                                  date.fromisoformat(missing[0]),
+                                  mode, currency)
+            if prices:
+                graph_days_put(route, mode, currency, prices)
+                cached, _ = graph_days_get(route, mode, currency, dates)
+                result = {ds: cached[ds] for ds in dates if ds in cached}
+                if result:
+                    return result
 
     days = {}
     errors = []
